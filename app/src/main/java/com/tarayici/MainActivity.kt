@@ -1,17 +1,21 @@
 package com.tarayici
 
 import android.Manifest
+import android.app.AlertDialog
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
+import android.opengl.Matrix
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.ViewGroup
 import android.widget.Button
@@ -28,6 +32,7 @@ import androidx.core.view.WindowInsetsCompat
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
 import com.google.ar.core.Session
+import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.UnavailableApkTooOldException
 import com.google.ar.core.exceptions.UnavailableArcoreNotInstalledException
 import com.google.ar.core.exceptions.UnavailableDeviceNotCompatibleException
@@ -42,29 +47,47 @@ import java.util.Date
 import java.util.Locale
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var statusText: TextView
+    private lateinit var guideText: TextView
     private lateinit var startButton: Button
     private lateinit var saveButton: Button
+    private lateinit var filesButton: Button
     private lateinit var glSurfaceView: GLSurfaceView
 
     private var arSession: Session? = null
     private var installRequested = false
     private var isScanning = false
     private var arSupported = false
-    private var lastFrameTimestampNs: Long = 0L
     private var cameraTextureId: Int = -1
     private var displayRotation: Int = 0
     private var viewportWidth: Int = 0
     private var viewportHeight: Int = 0
 
-    // Son yakalanan ARCore derinlik karesi
-    @Volatile private var lastDepthData: ShortArray? = null
-    @Volatile private var lastDepthWidth: Int = 0
-    @Volatile private var lastDepthHeight: Int = 0
+    // Çoklu kare derinlik biriktirme (stabilizasyon)
+    private val gridCols = 96
+    private val gridRows = 96
+    private val depthSum = FloatArray(gridCols * gridRows)
+    private val depthCount = IntArray(gridCols * gridRows)
+    @Volatile private var accumulatedFrames = 0
+
+    // Hareket ve kapsama yönlendirmesi (4 bölge: sol, sağ, üst, alt)
+    private var hasOriginPose = false
+    private var originX = 0f
+    private var originY = 0f
+    private var originZ = 0f
+    private var lastPoseX = 0f
+    private var lastPoseY = 0f
+    private var lastPoseZ = 0f
+    private var coveredLeft = false
+    private var coveredRight = false
+    private var coveredUp = false
+    private var coveredDown = false
+    private var lastGuideUpdateMs = 0L
 
     private val cameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -100,18 +123,37 @@ class MainActivity : ComponentActivity() {
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
         }
 
+        val topPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#990D1114"))
+            setPadding(32, 28, 32, 20)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+        }
+
         statusText = TextView(this).apply {
             text = "Kamera ve AR kontrol ediliyor..."
             setTextColor(Color.WHITE)
-            textSize = 15f
-            setBackgroundColor(Color.parseColor("#880D1114"))
-            setPadding(36, 36, 36, 36)
+            textSize = 14f
         }
+
+        guideText = TextView(this).apply {
+            text = "Başlat'a basıp nesnenin etrafında yavaşça hareket edin"
+            setTextColor(Color.parseColor("#7CE8D8"))
+            textSize = 15f
+            setPadding(0, 8, 0, 0)
+        }
+
+        topPanel.addView(statusText)
+        topPanel.addView(guideText)
 
         val controlsBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(28, 20, 28, 28)
+            setPadding(20, 18, 20, 26)
             setBackgroundColor(Color.parseColor("#CC0D1114"))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -123,117 +165,42 @@ class MainActivity : ComponentActivity() {
         startButton = Button(this).apply {
             text = "Başlat"
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 16
+                marginEnd = 10
             }
-            setOnClickListener {
-                if (!hasCameraPermission()) {
-                    requestCameraPermission()
-                    return@setOnClickListener
-                }
-                if (arSession == null) {
-                    initArSessionIfPossible()
-                }
-                val session = arSession
-                if (session == null) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Bu cihazda ARCore oturumu açılamadı",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    return@setOnClickListener
-                }
-
-                isScanning = !isScanning
-                if (isScanning) {
-                    if (cameraTextureId > 0) {
-                        session.setCameraTextureName(cameraTextureId)
-                    }
-                    if (viewportWidth > 0 && viewportHeight > 0) {
-                        session.setDisplayGeometry(displayRotation, viewportWidth, viewportHeight)
-                    }
-                    resumeArSession()
-                    startButton.text = "Durdur"
-                    statusText.text = "Canlı kamera / AR aktif"
-                } else {
-                    session.pause()
-                    startButton.text = "Başlat"
-                    statusText.text = "AR oturumu duraklatıldı"
-                }
-            }
+            setOnClickListener { toggleScanning() }
         }
 
         saveButton = Button(this).apply {
             text = "Kaydet"
             isEnabled = false
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 16
+                marginStart = 10
+                marginEnd = 10
             }
-            setOnClickListener {
-                saveButton.isEnabled = false
-                statusText.text = "OBJ ve STL oluşturuluyor..."
+            setOnClickListener { saveCurrentScan() }
+        }
 
-                val depthCopy = lastDepthData?.copyOf()
-                val dw = lastDepthWidth
-                val dh = lastDepthHeight
-
-                if (depthCopy != null && dw > 0 && dh > 0) {
-                    Thread {
-                        val exported = exportMeshFiles(depthCopy, dw, dh, null)
-                        runOnUiThread {
-                            saveButton.isEnabled = true
-                            if (exported != null) {
-                                statusText.text = "Kaydedildi: ${exported.first.name} / ${exported.second.name}"
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "OBJ + STL hazır: ${exported.first.name}",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            } else {
-                                statusText.text = "Kayıt oluşturulamadı"
-                            }
-                        }
-                    }.start()
-                } else {
-                    captureScreenBitmap { bitmap ->
-                        Thread {
-                            val exported = exportMeshFiles(null, 0, 0, bitmap)
-                            bitmap?.recycle()
-                            runOnUiThread {
-                                saveButton.isEnabled = true
-                                if (exported != null) {
-                                    statusText.text = "Kaydedildi: ${exported.first.name} / ${exported.second.name}"
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        "OBJ + STL hazır (kabartma): ${exported.first.name}",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                } else {
-                                    statusText.text = "Kayıt için görüntü alınamadı"
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        "Önce Başlat ile kamerayı açın",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            }
-                        }.start()
-                    }
-                }
+        filesButton = Button(this).apply {
+            text = "Dosyalar"
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = 10
             }
+            setOnClickListener { showSavedFilesDialog() }
         }
 
         controlsBar.addView(startButton)
         controlsBar.addView(saveButton)
+        controlsBar.addView(filesButton)
 
         root.addView(glSurfaceView)
-        root.addView(statusText)
+        root.addView(topPanel)
         root.addView(controlsBar)
         setContentView(root)
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            statusText.setPadding(36, systemBars.top + 28, 36, 24)
-            controlsBar.setPadding(28, 20, 28, systemBars.bottom + 28)
+            topPanel.setPadding(32, systemBars.top + 22, 32, 18)
+            controlsBar.setPadding(20, 18, 20, systemBars.bottom + 24)
             insets
         }
 
@@ -242,6 +209,305 @@ class MainActivity : ComponentActivity() {
         } else {
             requestCameraPermission()
         }
+    }
+
+    private fun toggleScanning() {
+        if (!hasCameraPermission()) {
+            requestCameraPermission()
+            return
+        }
+        if (arSession == null) {
+            initArSessionIfPossible()
+        }
+        val session = arSession
+        if (session == null) {
+            Toast.makeText(this, "Bu cihazda ARCore oturumu açılamadı", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        isScanning = !isScanning
+        if (isScanning) {
+            resetScanAccumulators()
+            if (cameraTextureId > 0) {
+                session.setCameraTextureName(cameraTextureId)
+            }
+            if (viewportWidth > 0 && viewportHeight > 0) {
+                session.setDisplayGeometry(displayRotation, viewportWidth, viewportHeight)
+            }
+            resumeArSession()
+            startButton.text = "Durdur"
+            statusText.text = "Canlı tarama aktif • Stabilizasyon açık"
+            guideText.text = "Sabit tutarak başlayın, ardından sola doğru yavaşça ilerleyin"
+        } else {
+            session.pause()
+            startButton.text = "Başlat"
+            statusText.text = "Duraklatıldı • Biriken kare: $accumulatedFrames"
+            guideText.text = "Kaydet'e basarak yumuşatılmış OBJ + STL oluşturabilirsiniz"
+        }
+    }
+
+    private fun resetScanAccumulators() {
+        depthSum.fill(0f)
+        depthCount.fill(0)
+        accumulatedFrames = 0
+        hasOriginPose = false
+        coveredLeft = false
+        coveredRight = false
+        coveredUp = false
+        coveredDown = false
+    }
+
+    private fun saveCurrentScan() {
+        saveButton.isEnabled = false
+        statusText.text = "Yumuşatılmış OBJ ve STL oluşturuluyor..."
+
+        val hasAccumulated = accumulatedFrames > 0
+        if (hasAccumulated) {
+            val sumCopy = depthSum.copyOf()
+            val countCopy = depthCount.copyOf()
+            Thread {
+                val exported = exportMeshFromAccumulated(sumCopy, countCopy)
+                runOnUiThread {
+                    saveButton.isEnabled = true
+                    if (exported != null) {
+                        statusText.text = "Kaydedildi: ${exported.first.name}"
+                        guideText.text = "Dosyalar bölümünden 3D önizlemeyi açabilirsiniz"
+                        Toast.makeText(
+                            this@MainActivity,
+                            "OBJ + STL hazır (${accumulatedFrames} kare)",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }.start()
+        } else {
+            captureScreenBitmap { bitmap ->
+                Thread {
+                    val exported = exportMeshFromBitmap(bitmap)
+                    bitmap?.recycle()
+                    runOnUiThread {
+                        saveButton.isEnabled = true
+                        if (exported != null) {
+                            statusText.text = "Kaydedildi (kabartma): ${exported.first.name}"
+                            guideText.text = "Dosyalar bölümünden 3D önizlemeyi açabilirsiniz"
+                            Toast.makeText(
+                                this@MainActivity,
+                                "OBJ + STL hazır: ${exported.first.name}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            statusText.text = "Görüntü alınamadı, önce Başlat'a basın"
+                        }
+                    }
+                }.start()
+            }
+        }
+    }
+
+    private fun getScansDir(): File = File(getExternalFilesDir(null), "scans").apply { mkdirs() }
+
+    private fun showSavedFilesDialog() {
+        val dir = getScansDir()
+        val files = dir.listFiles { f ->
+            f.isFile && (f.name.endsWith(".obj", true) || f.name.endsWith(".stl", true))
+        }?.sortedByDescending { it.lastModified() } ?: emptyList()
+
+        if (files.isEmpty()) {
+            Toast.makeText(this, "Henüz kayıtlı OBJ/STL dosyası yok", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val labels = files.map { f ->
+            val kb = (f.length() / 1024L).coerceAtLeast(1L)
+            "${f.name}  (${kb} KB)"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Kayıtlı 3D Dosyalar (${files.size})")
+            .setItems(labels) { _, which ->
+                val selected = files[which]
+                showFileActionsDialog(selected)
+            }
+            .setNegativeButton("Kapat", null)
+            .show()
+    }
+
+    private fun showFileActionsDialog(file: File) {
+        val options = arrayOf("Uygulama İçinde 3D Aç", "Paylaş / Dışa Aktar", "Dosyayı Sil")
+        AlertDialog.Builder(this)
+            .setTitle(file.name)
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> openInApp3DViewer(file)
+                    1 -> shareFile(file)
+                    2 -> {
+                        if (file.delete()) {
+                            Toast.makeText(this, "Silindi: ${file.name}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("İptal", null)
+            .show()
+    }
+
+    private fun openInApp3DViewer(file: File) {
+        val vertices = try {
+            if (file.name.endsWith(".obj", true)) {
+                parseObjTriangles(file)
+            } else {
+                parseAsciiStlTriangles(file)
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this, "Dosya okunamadı: ${e.message}", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (vertices.isEmpty()) {
+            Toast.makeText(this, "Modelde geçerli 3D geometri bulunamadı", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0C1116"))
+        }
+
+        val viewer = GLSurfaceView(this).apply {
+            setEGLContextClientVersion(2)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.55f).toInt()
+            )
+            val renderer = ModelPreviewRenderer(vertices)
+            setRenderer(renderer)
+            renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+
+            var prevX = 0f
+            var prevY = 0f
+            setOnTouchListener { _, event ->
+                when (event.action) {
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = event.x - prevX
+                        val dy = event.y - prevY
+                        renderer.rotY += dx * 0.45f
+                        renderer.rotX += dy * 0.45f
+                    }
+                }
+                prevX = event.x
+                prevY = event.y
+                true
+            }
+        }
+
+        val hint = TextView(this).apply {
+            text = "Döndürmek için sürükleyin • ${vertices.size / 9} üçgen"
+            setTextColor(Color.parseColor("#AEECE2"))
+            textSize = 13f
+            setPadding(24, 16, 24, 16)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            )
+        }
+
+        container.addView(viewer)
+        container.addView(hint)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(file.name)
+            .setView(container)
+            .setPositiveButton("Kapat", null)
+            .setNeutralButton("Paylaş") { _, _ -> shareFile(file) }
+            .create()
+
+        dialog.setOnDismissListener { viewer.onPause() }
+        dialog.show()
+    }
+
+    private fun shareFile(file: File) {
+        try {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/octet-stream"
+                putExtra(Intent.EXTRA_SUBJECT, file.name)
+                putExtra(Intent.EXTRA_TEXT, "3D Tarayıcı çıktısı: ${file.name}\nKonum:${file.absolutePath}")
+            }
+            startActivity(Intent.createChooser(intent, "3D Dosyayı Paylaş"))
+        } catch (_: Exception) {
+            Toast.makeText(this, "Dosya konumu: ${file.absolutePath}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun parseObjTriangles(file: File): FloatArray {
+        val verts = ArrayList<FloatArray>()
+        val tris = ArrayList<Float>()
+        file.forEachLine { line ->
+            val t = line.trim()
+            if (t.startsWith("v ")) {
+                val p = t.split(Regex("\\s+"))
+                if (p.size >= 4) {
+                    verts.add(floatArrayOf(p[1].toFloat(), p[2].toFloat(), p[3].toFloat()))
+                }
+            } else if (t.startsWith("f ")) {
+                val p = t.split(Regex("\\s+"))
+                if (p.size >= 4) {
+                    val i1 = p[1].substringBefore("/").toInt() - 1
+                    val i2 = p[2].substringBefore("/").toInt() - 1
+                    val i3 = p[3].substringBefore("/").toInt() - 1
+                    if (i1 in verts.indices && i2 in verts.indices && i3 in verts.indices) {
+                        for (i in listOf(i1, i2, i3)) {
+                            tris.add(verts[i][0]); tris.add(verts[i][1]); tris.add(verts[i][2])
+                        }
+                    }
+                }
+            }
+        }
+        return normalizeCenterScale(tris.toFloatArray())
+    }
+
+    private fun parseAsciiStlTriangles(file: File): FloatArray {
+        val tris = ArrayList<Float>()
+        file.forEachLine { line ->
+            val t = line.trim()
+            if (t.startsWith("vertex ")) {
+                val p = t.split(Regex("\\s+"))
+                if (p.size >= 4) {
+                    tris.add(p[1].toFloat())
+                    tris.add(p[2].toFloat())
+                    tris.add(p[3].toFloat())
+                }
+            }
+        }
+        return normalizeCenterScale(tris.toFloatArray())
+    }
+
+    private fun normalizeCenterScale(data: FloatArray): FloatArray {
+        if (data.isEmpty()) return data
+        var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+        var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+        var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
+        var i = 0
+        while (i + 2 < data.size) {
+            val x = data[i]; val y = data[i + 1]; val z = data[i + 2]
+            if (x < minX) minX = x; if (x > maxX) maxX = x
+            if (y < minY) minY = y; if (y > maxY) maxY = y
+            if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
+            i += 3
+        }
+        val cx = (minX + maxX) * 0.5f
+        val cy = (minY + maxY) * 0.5f
+        val cz = (minZ + maxZ) * 0.5f
+        val span = maxOf(maxX - minX, maxY - minY, maxZ - minZ).coerceAtLeast(1e-4f)
+        val scale = 1.6f / span
+        val out = FloatArray(data.size)
+        i = 0
+        while (i + 2 < data.size) {
+            out[i] = (data[i] - cx) * scale
+            out[i + 1] = (data[i + 1] - cy) * scale
+            out[i + 2] = (data[i + 2] - cz) * scale
+            i += 3
+        }
+        return out
     }
 
     override fun onResume() {
@@ -362,249 +628,18 @@ class MainActivity : ComponentActivity() {
         }, handler)
     }
 
-    private fun exportMeshFiles(
-        depthShortBuffer: ShortArray?,
-        width: Int,
-        height: Int,
-        fallbackBitmap: Bitmap?
-    ): Pair<File, File>? {
-        val outDir = File(getExternalFilesDir(null), "scans").apply { mkdirs() }
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val objFile = File(outDir, "scan_$stamp.obj")
-        val stlFile = File(outDir, "scan_$stamp.stl")
-
-        val cols = 64
-        val rows = 64
-        val vertices = Array(rows) { FloatArray(cols * 3) }
-
-        if (depthShortBuffer != null && width > 0 && height > 0) {
+    private fun smoothHeightMap(heightMap: FloatArray, cols: Int, rows: Int, passes: Int = 2): FloatArray {
+        var current = heightMap.copyOf()
+        val next = FloatArray(current.size)
+        repeat(passes) {
             for (r in 0 until rows) {
-                val sy = ((r.toFloat() / (rows - 1)) * (height - 1)).toInt()
                 for (c in 0 until cols) {
-                    val sx = ((c.toFloat() / (cols - 1)) * (width - 1)).toInt()
-                    val rawMm = depthShortBuffer[sy * width + sx].toInt() and 0xFFFF
-                    val zMeters = if (rawMm in 100..5000) rawMm / 1000f else 1.5f
-                    val x = (c - cols / 2f) * 0.02f
-                    val y = (rows / 2f - r) * 0.02f
-                    val idx = c * 3
-                    vertices[r][idx] = x
-                    vertices[r][idx + 1] = y
-                    vertices[r][idx + 2] = -zMeters
-                }
-            }
-        } else if (fallbackBitmap != null) {
-            val bw = fallbackBitmap.width
-            val bh = fallbackBitmap.height
-            for (r in 0 until rows) {
-                val sy = ((r.toFloat() / (rows - 1)) * (bh - 1)).toInt()
-                for (c in 0 until cols) {
-                    val sx = ((c.toFloat() / (cols - 1)) * (bw - 1)).toInt()
-                    val px = fallbackBitmap.getPixel(sx, sy)
-                    val luma = (0.299f * Color.red(px) +
-                        0.587f * Color.green(px) +
-                        0.114f * Color.blue(px)) / 255f
-                    val x = (c - cols / 2f) * 0.02f
-                    val y = (rows / 2f - r) * 0.02f
-                    val z = luma * 0.15f
-                    val idx = c * 3
-                    vertices[r][idx] = x
-                    vertices[r][idx + 1] = y
-                    vertices[r][idx + 2] = z
-                }
-            }
-        } else {
-            return null
-        }
-
-        val objBuilder = StringBuilder("# 3D Tarayici OBJ\n")
-        val stlBuilder = StringBuilder("solid scan\n")
-
-        for (r in 0 until rows) {
-            for (c in 0 until cols) {
-                val idx = c * 3
-                objBuilder.append("v ${vertices[r][idx]} ${vertices[r][idx + 1]} ${vertices[r][idx + 2]}\n")
-            }
-        }
-
-        fun vIdx(r: Int, c: Int) = r * cols + c + 1
-
-        for (r in 0 until rows - 1) {
-            for (c in 0 until cols - 1) {
-                val i1 = vIdx(r, c)
-                val i2 = vIdx(r, c + 1)
-                val i3 = vIdx(r + 1, c + 1)
-                val i4 = vIdx(r + 1, c)
-                objBuilder.append("f $i1 $i2 $i3\nf $i1 $i3 $i4\n")
-
-                val p1 = floatArrayOf(vertices[r][c * 3], vertices[r][c * 3 + 1], vertices[r][c * 3 + 2])
-                val p2 = floatArrayOf(vertices[r][(c + 1) * 3], vertices[r][(c + 1) * 3 + 1], vertices[r][(c + 1) * 3 + 2])
-                val p3 = floatArrayOf(vertices[r + 1][(c + 1) * 3], vertices[r + 1][(c + 1) * 3 + 1], vertices[r + 1][(c + 1) * 3 + 2])
-                val p4 = floatArrayOf(vertices[r + 1][c * 3], vertices[r + 1][c * 3 + 1], vertices[r + 1][c * 3 + 2])
-
-                appendStlTriangle(stlBuilder, p1, p2, p3)
-                appendStlTriangle(stlBuilder, p1, p3, p4)
-            }
-        }
-
-        stlBuilder.append("endsolid scan\n")
-        objFile.writeText(objBuilder.toString())
-        stlFile.writeText(stlBuilder.toString())
-        return objFile to stlFile
-    }
-
-    private fun appendStlTriangle(sb: StringBuilder, a: FloatArray, b: FloatArray, c: FloatArray) {
-        val ux = b[0] - a[0]; val uy = b[1] - a[1]; val uz = b[2] - a[2]
-        val vx = c[0] - a[0]; val vy = c[1] - a[1]; val vz = c[2] - a[2]
-        var nx = uy * vz - uz * vy
-        var ny = uz * vx - ux * vz
-        var nz = ux * vy - uy * vx
-        val len = sqrt((nx * nx + ny * ny + nz * nz).toDouble()).toFloat().coerceAtLeast(1e-6f)
-        nx /= len; ny /= len; nz /= len
-        sb.append("  facet normal $nx $ny $nz\n    outer loop\n")
-        sb.append("      vertex ${a[0]} ${a[1]} ${a[2]}\n")
-        sb.append("      vertex ${b[0]} ${b[1]} ${b[2]}\n")
-        sb.append("      vertex ${c[0]} ${c[1]} ${c[2]}\n")
-        sb.append("    endloop\n  endfacet\n")
-    }
-
-    private inner class CameraBackgroundRenderer : GLSurfaceView.Renderer {
-        private var programId = 0
-        private var posHandle = 0
-        private var texHandle = 0
-        private var samplerHandle = 0
-
-        private val quadCoords = floatArrayOf(
-            -1f, -1f,
-             1f, -1f,
-            -1f,  1f,
-             1f,  1f
-        )
-        private val quadTexCoords = floatArrayOf(
-            0f, 1f,
-            1f, 1f,
-            0f, 0f,
-            1f, 0f
-        )
-
-        private val vertexBuffer: FloatBuffer = ByteBuffer.allocateDirect(quadCoords.size * 4)
-            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
-                put(quadCoords)
-                position(0)
-            }
-        private val texCoordBuffer: FloatBuffer = ByteBuffer.allocateDirect(quadTexCoords.size * 4)
-            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
-                put(quadTexCoords)
-                position(0)
-            }
-
-        private val vertexShader = """
-            attribute vec4 aPosition;
-            attribute vec2 aTexCoord;
-            varying vec2 vTexCoord;
-            void main() {
-                gl_Position = aPosition;
-                vTexCoord = aTexCoord;
-            }
-        """.trimIndent()
-
-        private val fragmentShader = """
-            #extension GL_OES_EGL_image_external : require
-            precision mediump float;
-            varying vec2 vTexCoord;
-            uniform samplerExternalOES sTexture;
-            void main() {
-                gl_FragColor = texture2D(sTexture, vTexCoord);
-            }
-        """.trimIndent()
-
-        override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-            val textures = IntArray(1)
-            GLES20.glGenTextures(1, textures, 0)
-            cameraTextureId = textures[0]
-
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
-            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-
-            programId = createProgram(vertexShader, fragmentShader)
-            posHandle = GLES20.glGetAttribLocation(programId, "aPosition")
-            texHandle = GLES20.glGetAttribLocation(programId, "aTexCoord")
-            samplerHandle = GLES20.glGetUniformLocation(programId, "sTexture")
-
-            arSession?.setCameraTextureName(cameraTextureId)
-        }
-
-        override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-            viewportWidth = width
-            viewportHeight = height
-            @Suppress("DEPRECATION")
-            displayRotation = windowManager.defaultDisplay?.rotation ?: 0
-            GLES20.glViewport(0, 0, width, height)
-            arSession?.setDisplayGeometry(displayRotation, width, height)
-        }
-
-        override fun onDrawFrame(gl: GL10?) {
-            GLES20.glClearColor(0.06f, 0.08f, 0.10f, 1.0f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
-
-            val session = arSession ?: return
-            if (!isScanning) return
-
-            try {
-                val frame = session.update()
-                lastFrameTimestampNs = frame.timestamp
-
-                try {
-                    val depthImage = frame.acquireDepthImage16Bits()
-                    val plane = depthImage.planes[0]
-                    val shortBuf = plane.buffer.order(ByteOrder.nativeOrder()).asShortBuffer()
-                    val arr = ShortArray(shortBuf.remaining())
-                    shortBuf.get(arr)
-                    lastDepthWidth = depthImage.width
-                    lastDepthHeight = depthImage.height
-                    lastDepthData = arr
-                    depthImage.close()
-                } catch (_: Exception) {
-                    // Cihazda derinlik verisi hazır değilse PixelCopy fallback kullanılır
-                }
-            } catch (_: Exception) {
-                return
-            }
-
-            GLES20.glUseProgram(programId)
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
-            GLES20.glUniform1i(samplerHandle, 0)
-
-            GLES20.glEnableVertexAttribArray(posHandle)
-            GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
-
-            GLES20.glEnableVertexAttribArray(texHandle)
-            GLES20.glVertexAttribPointer(texHandle, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
-
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-            GLES20.glDisableVertexAttribArray(posHandle)
-            GLES20.glDisableVertexAttribArray(texHandle)
-        }
-
-        private fun createProgram(vsSource: String, fsSource: String): Int {
-            val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsSource)
-            val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsSource)
-            return GLES20.glCreateProgram().also { prog ->
-                GLES20.glAttachShader(prog, vs)
-                GLES20.glAttachShader(prog, fs)
-                GLES20.glLinkProgram(prog)
-            }
-        }
-
-        private fun compileShader(type: Int, source: String): Int {
-            return GLES20.glCreateShader(type).also { shader ->
-                GLES20.glShaderSource(shader, source)
-                GLES20.glCompileShader(shader)
-            }
-        }
-    }
-}
+                    var sum = 0f
+                    var wSum = 0f
+                    for (dr in -1..1) {
+                        val nr = r + dr
+                        if (nr !in 0 until rows) continue
+                        for (dc in -1..1) {
+                            val nc = c + dc
+                            if (nc !in 0 until cols) continue
+                            val w = if (dr
