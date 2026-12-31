@@ -47,7 +47,6 @@ import java.util.Date
 import java.util.Locale
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
-import kotlin.math.abs
 import kotlin.math.sqrt
 
 class MainActivity : ComponentActivity() {
@@ -68,14 +67,12 @@ class MainActivity : ComponentActivity() {
     private var viewportWidth: Int = 0
     private var viewportHeight: Int = 0
 
-    // Çoklu kare derinlik biriktirme (stabilizasyon)
     private val gridCols = 96
     private val gridRows = 96
     private val depthSum = FloatArray(gridCols * gridRows)
     private val depthCount = IntArray(gridCols * gridRows)
     @Volatile private var accumulatedFrames = 0
 
-    // Hareket ve kapsama yönlendirmesi (4 bölge: sol, sağ, üst, alt)
     private var hasOriginPose = false
     private var originX = 0f
     private var originY = 0f
@@ -261,8 +258,8 @@ class MainActivity : ComponentActivity() {
         saveButton.isEnabled = false
         statusText.text = "Yumuşatılmış OBJ ve STL oluşturuluyor..."
 
-        val hasAccumulated = accumulatedFrames > 0
-        if (hasAccumulated) {
+        val framesSnapshot = accumulatedFrames
+        if (framesSnapshot > 0) {
             val sumCopy = depthSum.copyOf()
             val countCopy = depthCount.copyOf()
             Thread {
@@ -270,13 +267,16 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     saveButton.isEnabled = true
                     if (exported != null) {
-                        statusText.text = "Kaydedildi: ${exported.first.name}"
+                        val (objFile, stlFile) = exported
+                        statusText.text = "Kaydedildi: ${objFile.name}"
                         guideText.text = "Dosyalar bölümünden 3D önizlemeyi açabilirsiniz"
                         Toast.makeText(
                             this@MainActivity,
-                            "OBJ + STL hazır (${accumulatedFrames} kare)",
+                            "OBJ + STL hazır ($framesSnapshot kare):${stlFile.name}",
                             Toast.LENGTH_LONG
                         ).show()
+                    } else {
+                        statusText.text = "Kayıt oluşturulamadı"
                     }
                 }
             }.start()
@@ -288,11 +288,12 @@ class MainActivity : ComponentActivity() {
                     runOnUiThread {
                         saveButton.isEnabled = true
                         if (exported != null) {
-                            statusText.text = "Kaydedildi (kabartma): ${exported.first.name}"
+                            val (objFile, _) = exported
+                            statusText.text = "Kaydedildi (kabartma): ${objFile.name}"
                             guideText.text = "Dosyalar bölümünden 3D önizlemeyi açabilirsiniz"
                             Toast.makeText(
                                 this@MainActivity,
-                                "OBJ + STL hazır: ${exported.first.name}",
+                                "OBJ + STL hazır: ${objFile.name}",
                                 Toast.LENGTH_LONG
                             ).show()
                         } else {
@@ -324,10 +325,7 @@ class MainActivity : ComponentActivity() {
 
         AlertDialog.Builder(this)
             .setTitle("Kayıtlı 3D Dosyalar (${files.size})")
-            .setItems(labels) { _, which ->
-                val selected = files[which]
-                showFileActionsDialog(selected)
-            }
+            .setItems(labels) { _, which -> showFileActionsDialog(files[which]) }
             .setNegativeButton("Kapat", null)
             .show()
     }
@@ -340,10 +338,8 @@ class MainActivity : ComponentActivity() {
                 when (which) {
                     0 -> openInApp3DViewer(file)
                     1 -> shareFile(file)
-                    2 -> {
-                        if (file.delete()) {
-                            Toast.makeText(this, "Silindi: ${file.name}", Toast.LENGTH_SHORT).show()
-                        }
+                    2 -> if (file.delete()) {
+                        Toast.makeText(this, "Silindi: ${file.name}", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -372,26 +368,22 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(Color.parseColor("#0C1116"))
         }
 
+        val renderer = ModelPreviewRenderer(vertices)
         val viewer = GLSurfaceView(this).apply {
             setEGLContextClientVersion(2)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 (resources.displayMetrics.heightPixels * 0.55f).toInt()
             )
-            val renderer = ModelPreviewRenderer(vertices)
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
 
             var prevX = 0f
             var prevY = 0f
             setOnTouchListener { _, event ->
-                when (event.action) {
-                    MotionEvent.ACTION_MOVE -> {
-                        val dx = event.x - prevX
-                        val dy = event.y - prevY
-                        renderer.rotY += dx * 0.45f
-                        renderer.rotX += dy * 0.45f
-                    }
+                if (event.action == MotionEvent.ACTION_MOVE) {
+                    renderer.rotY += (event.x - prevX) * 0.45f
+                    renderer.rotX += (event.y - prevY) * 0.45f
                 }
                 prevX = event.x
                 prevY = event.y
@@ -489,157 +481,4 @@ class MainActivity : ComponentActivity() {
         var i = 0
         while (i + 2 < data.size) {
             val x = data[i]; val y = data[i + 1]; val z = data[i + 2]
-            if (x < minX) minX = x; if (x > maxX) maxX = x
-            if (y < minY) minY = y; if (y > maxY) maxY = y
-            if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
-            i += 3
-        }
-        val cx = (minX + maxX) * 0.5f
-        val cy = (minY + maxY) * 0.5f
-        val cz = (minZ + maxZ) * 0.5f
-        val span = maxOf(maxX - minX, maxY - minY, maxZ - minZ).coerceAtLeast(1e-4f)
-        val scale = 1.6f / span
-        val out = FloatArray(data.size)
-        i = 0
-        while (i + 2 < data.size) {
-            out[i] = (data[i] - cx) * scale
-            out[i + 1] = (data[i + 1] - cy) * scale
-            out[i + 2] = (data[i + 2] - cz) * scale
-            i += 3
-        }
-        return out
-    }
-
-    override fun onResume() {
-        super.onResume()
-        glSurfaceView.onResume()
-        if (hasCameraPermission() && arSession == null) {
-            initArSessionIfPossible()
-        }
-        if (isScanning) {
-            resumeArSession()
-        }
-    }
-
-    override fun onPause() {
-        if (isScanning) {
-            arSession?.pause()
-        }
-        glSurfaceView.onPause()
-        super.onPause()
-    }
-
-    override fun onDestroy() {
-        arSession?.close()
-        arSession = null
-        super.onDestroy()
-    }
-
-    private fun hasCameraPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
-    }
-
-    private fun requestCameraPermission() {
-        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-    }
-
-    private fun initArSessionIfPossible() {
-        try {
-            when (ArCoreApk.getInstance().requestInstall(this, !installRequested)) {
-                ArCoreApk.InstallStatus.INSTALL_REQUESTED -> {
-                    installRequested = true
-                    statusText.text = "Google Play Hizmetleri (AR) kurulumu istendi..."
-                    return
-                }
-                ArCoreApk.InstallStatus.INSTALLED -> Unit
-            }
-
-            val session = Session(this)
-            val config = Config(session).apply {
-                updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
-                focusMode = Config.FocusMode.AUTO
-                if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
-                    depthMode = Config.DepthMode.AUTOMATIC
-                }
-            }
-            session.configure(config)
-            if (cameraTextureId > 0) {
-                session.setCameraTextureName(cameraTextureId)
-            }
-
-            arSession = session
-            arSupported = true
-            saveButton.isEnabled = true
-            statusText.text = "AR oturumu hazır • Başlat'a bas"
-        } catch (_: UnavailableUserDeclinedInstallationException) {
-            statusText.text = "ARCore kurulumu reddedildi."
-        } catch (_: UnavailableArcoreNotInstalledException) {
-            statusText.text = "ARCore yüklü değil."
-        } catch (_: UnavailableApkTooOldException) {
-            statusText.text = "ARCore sürümü eski, güncelleyin."
-        } catch (_: UnavailableSdkTooOldException) {
-            statusText.text = "Android SDK sürümü ARCore için eski."
-        } catch (_: UnavailableDeviceNotCompatibleException) {
-            arSupported = false
-            saveButton.isEnabled = false
-            statusText.text = "Bu cihaz ARCore desteklemiyor."
-        } catch (e: Exception) {
-            statusText.text = "AR oturumu açılamadı: ${e.javaClass.simpleName}"
-        }
-    }
-
-    private fun resumeArSession() {
-        try {
-            arSession?.resume()
-        } catch (e: Exception) {
-            isScanning = false
-            startButton.text = "Başlat"
-            statusText.text = "AR devam ettirilemedi: ${e.javaClass.simpleName}"
-        }
-    }
-
-    private fun captureScreenBitmap(onDone: (Bitmap?) -> Unit) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            onDone(null)
-            return
-        }
-        val width = glSurfaceView.width
-        val height = glSurfaceView.height
-        if (width <= 0 || height <= 0) {
-            onDone(null)
-            return
-        }
-
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val thread = HandlerThread("PixelCopyThread").apply { start() }
-        val handler = Handler(thread.looper)
-
-        PixelCopy.request(glSurfaceView, bitmap, { result ->
-            thread.quitSafely()
-            if (result != PixelCopy.SUCCESS) {
-                bitmap.recycle()
-                runOnUiThread { onDone(null) }
-                return@request
-            }
-            runOnUiThread { onDone(bitmap) }
-        }, handler)
-    }
-
-    private fun smoothHeightMap(heightMap: FloatArray, cols: Int, rows: Int, passes: Int = 2): FloatArray {
-        var current = heightMap.copyOf()
-        val next = FloatArray(current.size)
-        repeat(passes) {
-            for (r in 0 until rows) {
-                for (c in 0 until cols) {
-                    var sum = 0f
-                    var wSum = 0f
-                    for (dr in -1..1) {
-                        val nr = r + dr
-                        if (nr !in 0 until rows) continue
-                        for (dc in -1..1) {
-                            val nc = c + dc
-                            if (nc !in 0 until cols) continue
-                            val w = if (dr
+            if (x < minX) minX = x
