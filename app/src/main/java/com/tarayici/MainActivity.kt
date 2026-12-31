@@ -272,7 +272,7 @@ class MainActivity : ComponentActivity() {
                         guideText.text = "Dosyalar bölümünden 3D önizlemeyi açabilirsiniz"
                         Toast.makeText(
                             this@MainActivity,
-                            "OBJ + STL hazır ($framesSnapshot kare):${stlFile.name}",
+                            "OBJ + STL hazır ($framesSnapshot kare): ${stlFile.name}",
                             Toast.LENGTH_LONG
                         ).show()
                     } else {
@@ -422,7 +422,7 @@ class MainActivity : ComponentActivity() {
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "application/octet-stream"
                 putExtra(Intent.EXTRA_SUBJECT, file.name)
-                putExtra(Intent.EXTRA_TEXT, "3D Tarayıcı çıktısı: ${file.name}\nKonum:${file.absolutePath}")
+                putExtra(Intent.EXTRA_TEXT, "3D Tarayıcı çıktısı: ${file.name}\nKonum: ${file.absolutePath}")
             }
             startActivity(Intent.createChooser(intent, "3D Dosyayı Paylaş"))
         } catch (_: Exception) {
@@ -481,4 +481,523 @@ class MainActivity : ComponentActivity() {
         var i = 0
         while (i + 2 < data.size) {
             val x = data[i]; val y = data[i + 1]; val z = data[i + 2]
-            if (x < minX) minX = x
+            if (x < minX) minX = x; if (x > maxX) maxX = x
+            if (y < minY) minY = y; if (y > maxY) maxY = y
+            if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
+            i += 3
+        }
+        val cx = (minX + maxX) * 0.5f
+        val cy = (minY + maxY) * 0.5f
+        val cz = (minZ + maxZ) * 0.5f
+        val span = maxOf(maxX - minX, maxY - minY, maxZ - minZ).coerceAtLeast(1e-4f)
+        val scale = 1.6f / span
+        val out = FloatArray(data.size)
+        i = 0
+        while (i + 2 < data.size) {
+            out[i] = (data[i] - cx) * scale
+            out[i + 1] = (data[i + 1] - cy) * scale
+            out[i + 2] = (data[i + 2] - cz) * scale
+            i += 3
+        }
+        return out
+    }
+
+    override fun onResume() {
+        super.onResume()
+        glSurfaceView.onResume()
+        if (hasCameraPermission() && arSession == null) {
+            initArSessionIfPossible()
+        }
+        if (isScanning) {
+            resumeArSession()
+        }
+    }
+
+    override fun onPause() {
+        if (isScanning) {
+            arSession?.pause()
+        }
+        glSurfaceView.onPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        arSession?.close()
+        arSession = null
+        super.onDestroy()
+    }
+
+    private fun hasCameraPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestCameraPermission() {
+        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    private fun initArSessionIfPossible() {
+        try {
+            when (ArCoreApk.getInstance().requestInstall(this, !installRequested)) {
+                ArCoreApk.InstallStatus.INSTALL_REQUESTED -> {
+                    installRequested = true
+                    statusText.text = "Google Play Hizmetleri (AR) kurulumu istendi..."
+                    return
+                }
+                ArCoreApk.InstallStatus.INSTALLED -> Unit
+            }
+
+            val session = Session(this)
+            val config = Config(session).apply {
+                updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+                focusMode = Config.FocusMode.AUTO
+                if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+                    depthMode = Config.DepthMode.AUTOMATIC
+                }
+            }
+            session.configure(config)
+            if (cameraTextureId > 0) {
+                session.setCameraTextureName(cameraTextureId)
+            }
+
+            arSession = session
+            arSupported = true
+            saveButton.isEnabled = true
+            statusText.text = "AR oturumu hazır • Başlat'a bas"
+        } catch (_: UnavailableUserDeclinedInstallationException) {
+            statusText.text = "ARCore kurulumu reddedildi."
+        } catch (_: UnavailableArcoreNotInstalledException) {
+            statusText.text = "ARCore yüklü değil."
+        } catch (_: UnavailableApkTooOldException) {
+            statusText.text = "ARCore sürümü eski, güncelleyin."
+        } catch (_: UnavailableSdkTooOldException) {
+            statusText.text = "Android SDK sürümü ARCore için eski."
+        } catch (_: UnavailableDeviceNotCompatibleException) {
+            arSupported = false
+            saveButton.isEnabled = false
+            statusText.text = "Bu cihaz ARCore desteklemiyor."
+        } catch (e: Exception) {
+            statusText.text = "AR oturumu açılamadı: ${e.javaClass.simpleName}"
+        }
+    }
+
+    private fun resumeArSession() {
+        try {
+            arSession?.resume()
+        } catch (e: Exception) {
+            isScanning = false
+            startButton.text = "Başlat"
+            statusText.text = "AR devam ettirilemedi: ${e.javaClass.simpleName}"
+        }
+    }
+
+    private fun captureScreenBitmap(onDone: (Bitmap?) -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            onDone(null)
+            return
+        }
+        val width = glSurfaceView.width
+        val height = glSurfaceView.height
+        if (width <= 0 || height <= 0) {
+            onDone(null)
+            return
+        }
+
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val thread = HandlerThread("PixelCopyThread").apply { start() }
+        val handler = Handler(thread.looper)
+
+        PixelCopy.request(glSurfaceView, bitmap, { result ->
+            thread.quitSafely()
+            if (result != PixelCopy.SUCCESS) {
+                bitmap.recycle()
+                runOnUiThread { onDone(null) }
+                return@request
+            }
+            runOnUiThread { onDone(bitmap) }
+        }, handler)
+    }
+
+    private fun smoothHeightMap(heightMap: FloatArray, cols: Int, rows: Int, passes: Int = 2): FloatArray {
+        var current = heightMap.copyOf()
+        val next = FloatArray(current.size)
+        repeat(passes) {
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    var sum = 0f
+                    var wSum = 0f
+                    for (dr in -1..1) {
+                        val nr = r + dr
+                        if (nr !in 0 until rows) continue
+                        for (dc in -1..1) {
+                            val nc = c + dc
+                            if (nc !in 0 until cols) continue
+                            val w = if (dr == 0 && dc == 0) 4f else if (dr == 0 || dc == 0) 2f else 1f
+                            sum += current[nr * cols + nc] * w
+                            wSum += w
+                        }
+                    }
+                    next[r * cols + c] = sum / wSum
+                }
+            }
+            current = next.copyOf()
+        }
+        return current
+    }
+
+    private fun exportMeshFromAccumulated(sum: FloatArray, count: IntArray): Pair<File, File>? {
+        val rawHeights = FloatArray(gridCols * gridRows)
+        for (i in rawHeights.indices) {
+            rawHeights[i] = if (count[i] > 0) (sum[i] / count[i]) else 1.2f
+        }
+        val smoothed = smoothHeightMap(rawHeights, gridCols, gridRows, passes = 3)
+        return writeObjAndStl(smoothed, negateZ = true)
+    }
+
+    private fun exportMeshFromBitmap(bitmap: Bitmap?): Pair<File, File>? {
+        if (bitmap == null) return null
+        val bw = bitmap.width
+        val bh = bitmap.height
+        val rawHeights = FloatArray(gridCols * gridRows)
+        for (r in 0 until gridRows) {
+            val sy = ((r.toFloat() / (gridRows - 1)) * (bh - 1)).toInt()
+            for (c in 0 until gridCols) {
+                val sx = ((c.toFloat() / (gridCols - 1)) * (bw - 1)).toInt()
+                val px = bitmap.getPixel(sx, sy)
+                val luma = (0.299f * Color.red(px) + 0.587f * Color.green(px) + 0.114f * Color.blue(px)) / 255f
+                rawHeights[r * gridCols + c] = luma * 0.22f
+            }
+        }
+        val smoothed = smoothHeightMap(rawHeights, gridCols, gridRows, passes = 2)
+        return writeObjAndStl(smoothed, negateZ = false)
+    }
+
+    private fun writeObjAndStl(heights: FloatArray, negateZ: Boolean): Pair<File, File> {
+        val outDir = getScansDir()
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val objFile = File(outDir, "scan_$stamp.obj")
+        val stlFile = File(outDir, "scan_$stamp.stl")
+
+        val objBuilder = StringBuilder("# 3D Tarayici Smoothed OBJ\n")
+        val stlBuilder = StringBuilder("solid scan\n")
+
+        val verts = Array(gridRows * gridCols) { FloatArray(3) }
+        for (r in 0 until gridRows) {
+            for (c in 0 until gridCols) {
+                val idx = r * gridCols + c
+                val x = (c - gridCols / 2f) * 0.015f
+                val y = (gridRows / 2f - r) * 0.015f
+                val z = if (negateZ) -heights[idx] else heights[idx]
+                verts[idx][0] = x
+                verts[idx][1] = y
+                verts[idx][2] = z
+                objBuilder.append("v $x $y $z\n")
+            }
+        }
+
+        fun vIdx(r: Int, c: Int) = r * gridCols + c + 1
+
+        for (r in 0 until gridRows - 1) {
+            for (c in 0 until gridCols - 1) {
+                val i1 = vIdx(r, c)
+                val i2 = vIdx(r, c + 1)
+                val i3 = vIdx(r + 1, c + 1)
+                val i4 = vIdx(r + 1, c)
+                objBuilder.append("f $i1 $i2 $i3\nf $i1 $i3 $i4\n")
+
+                val p1 = verts[r * gridCols + c]
+                val p2 = verts[r * gridCols + (c + 1)]
+                val p3 = verts[(r + 1) * gridCols + (c + 1)]
+                val p4 = verts[(r + 1) * gridCols + c]
+                appendStlTriangle(stlBuilder, p1, p2, p3)
+                appendStlTriangle(stlBuilder, p1, p3, p4)
+            }
+        }
+
+        stlBuilder.append("endsolid scan\n")
+        objFile.writeText(objBuilder.toString())
+        stlFile.writeText(stlBuilder.toString())
+        return objFile to stlFile
+    }
+
+    private fun appendStlTriangle(sb: StringBuilder, a: FloatArray, b: FloatArray, c: FloatArray) {
+        val ux = b[0] - a[0]; val uy = b[1] - a[1]; val uz = b[2] - a[2]
+        val vx = c[0] - a[0]; val vy = c[1] - a[1]; val vz = c[2] - a[2]
+        var nx = uy * vz - uz * vy
+        var ny = uz * vx - ux * vz
+        var nz = ux * vy - uy * vx
+        val len = sqrt((nx * nx + ny * ny + nz * nz).toDouble()).toFloat().coerceAtLeast(1e-6f)
+        nx /= len; ny /= len; nz /= len
+        sb.append("  facet normal $nx $ny $nz\n    outer loop\n")
+        sb.append("      vertex ${a[0]} ${a[1]} ${a[2]}\n")
+        sb.append("      vertex ${b[0]} ${b[1]} ${b[2]}\n")
+        sb.append("      vertex ${c[0]} ${c[1]} ${c[2]}\n")
+        sb.append("    endloop\n  endfacet\n")
+    }
+
+    private fun updateScanGuidance(poseX: Float, poseY: Float, poseZ: Float, trackingOk: Boolean) {
+        val now = System.currentTimeMillis()
+        if (now - lastGuideUpdateMs < 350L) return
+        lastGuideUpdateMs = now
+
+        if (!trackingOk) {
+            runOnUiThread {
+                guideText.text = "Yüzey takibi zayıf • Işığı artırın ve yavaşça hareket edin"
+            }
+            return
+        }
+
+        if (!hasOriginPose) {
+            originX = poseX; originY = poseY; originZ = poseZ
+            lastPoseX = poseX; lastPoseY = poseY; lastPoseZ = poseZ
+            hasOriginPose = true
+            return
+        }
+
+        val stepDist = sqrt(
+            (poseX - lastPoseX) * (poseX - lastPoseX) +
+                (poseY - lastPoseY) * (poseY - lastPoseY) +
+                (poseZ - lastPoseZ) * (poseZ - lastPoseZ)
+        )
+        lastPoseX = poseX; lastPoseY = poseY; lastPoseZ = poseZ
+
+        val dx = poseX - originX
+        val dy = poseY - originY
+        if (dx < -0.14f) coveredLeft = true
+        if (dx > 0.14f) coveredRight = true
+        if (dy > 0.10f) coveredUp = true
+        if (dy < -0.10f) coveredDown = true
+
+        val doneCount = listOf(coveredLeft, coveredRight, coveredUp, coveredDown).count { it }
+        val message = when {
+            stepDist > 0.12f -> "Çok hızlı hareket ediyorsun, biraz yavaşla"
+            !coveredLeft -> "Sol tarafa doğru biraz ilerle ($doneCount/4 açı)"
+            !coveredRight -> "Şimdi sağ tarafa geç, bu kısmı henüz çekmedin ($doneCount/4 açı)"
+            !coveredUp -> "Biraz yukarı çıkıp üst açıyı tara ($doneCount/4 açı)"
+            !coveredDown -> "Biraz aşağı inip alt kısmı tamamla ($doneCount/4 açı)"
+            else -> "Harika! 4 açı da tamamlandı • Kaydet'e basabilirsiniz ($accumulatedFrames kare)"
+        }
+
+        runOnUiThread {
+            statusText.text = "Canlı tarama • Toplanan kare: $accumulatedFrames"
+            guideText.text = message
+        }
+    }
+
+    private inner class CameraBackgroundRenderer : GLSurfaceView.Renderer {
+        private var programId = 0
+        private var posHandle = 0
+        private var texHandle = 0
+        private var samplerHandle = 0
+
+        private val quadCoords = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
+        private val quadTexCoords = floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
+
+        private val vertexBuffer: FloatBuffer = ByteBuffer.allocateDirect(quadCoords.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(quadCoords); position(0)
+            }
+        private val texCoordBuffer: FloatBuffer = ByteBuffer.allocateDirect(quadTexCoords.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(quadTexCoords); position(0)
+            }
+
+        private val vertexShader = """
+            attribute vec4 aPosition;
+            attribute vec2 aTexCoord;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTexCoord = aTexCoord;
+            }
+        """.trimIndent()
+
+        private val fragmentShader = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vTexCoord;
+            uniform samplerExternalOES sTexture;
+            void main() {
+                gl_FragColor = texture2D(sTexture, vTexCoord);
+            }
+        """.trimIndent()
+
+        override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+            val textures = IntArray(1)
+            GLES20.glGenTextures(1, textures, 0)
+            cameraTextureId = textures[0]
+
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+
+            programId = createProgram(vertexShader, fragmentShader)
+            posHandle = GLES20.glGetAttribLocation(programId, "aPosition")
+            texHandle = GLES20.glGetAttribLocation(programId, "aTexCoord")
+            samplerHandle = GLES20.glGetUniformLocation(programId, "sTexture")
+
+            arSession?.setCameraTextureName(cameraTextureId)
+        }
+
+        override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+            viewportWidth = width
+            viewportHeight = height
+            @Suppress("DEPRECATION")
+            displayRotation = windowManager.defaultDisplay?.rotation ?: 0
+            GLES20.glViewport(0, 0, width, height)
+            arSession?.setDisplayGeometry(displayRotation, width, height)
+        }
+
+        override fun onDrawFrame(gl: GL10?) {
+            GLES20.glClearColor(0.06f, 0.08f, 0.10f, 1.0f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+
+            val session = arSession ?: return
+            if (!isScanning) return
+
+            try {
+                val frame = session.update()
+                val cam = frame.camera
+                val pose = cam.pose
+                updateScanGuidance(pose.tx(), pose.ty(), pose.tz(), cam.trackingState == TrackingState.TRACKING)
+
+                try {
+                    val depthImage = frame.acquireDepthImage16Bits()
+                    val plane = depthImage.planes[0]
+                    val shortBuf = plane.buffer.order(ByteOrder.nativeOrder()).asShortBuffer()
+                    val dw = depthImage.width
+                    val dh = depthImage.height
+                    val arr = ShortArray(shortBuf.remaining())
+                    shortBuf.get(arr)
+                    depthImage.close()
+
+                    for (r in 0 until gridRows) {
+                        val sy = ((r.toFloat() / (gridRows - 1)) * (dh - 1)).toInt()
+                        for (c in 0 until gridCols) {
+                            val sx = ((c.toFloat() / (gridCols - 1)) * (dw - 1)).toInt()
+                            val rawMm = arr[sy * dw + sx].toInt() and 0xFFFF
+                            if (rawMm in 150..4500) {
+                                val idx = r * gridCols + c
+                                depthSum[idx] += rawMm / 1000f
+                                depthCount[idx]++
+                            }
+                        }
+                    }
+                    accumulatedFrames++
+                } catch (_: Exception) {
+                }
+            } catch (_: Exception) {
+                return
+            }
+
+            GLES20.glUseProgram(programId)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
+            GLES20.glUniform1i(samplerHandle, 0)
+
+            GLES20.glEnableVertexAttribArray(posHandle)
+            GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+
+            GLES20.glEnableVertexAttribArray(texHandle)
+            GLES20.glVertexAttribPointer(texHandle, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
+
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+            GLES20.glDisableVertexAttribArray(posHandle)
+            GLES20.glDisableVertexAttribArray(texHandle)
+        }
+    }
+
+    private inner class ModelPreviewRenderer(triangles: FloatArray) : GLSurfaceView.Renderer {
+        @Volatile var rotX = 20f
+        @Volatile var rotY = 25f
+
+        private val vertexCount = triangles.size / 3
+        private val vertexBuffer: FloatBuffer = ByteBuffer.allocateDirect(triangles.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(triangles); position(0)
+            }
+
+        private val mvpMatrix = FloatArray(16)
+        private val projMatrix = FloatArray(16)
+        private val viewMatrix = FloatArray(16)
+        private val modelMatrix = FloatArray(16)
+        private val tempMatrix = FloatArray(16)
+
+        private var programId = 0
+        private var posHandle = 0
+        private var mvpHandle = 0
+        private var colorHandle = 0
+
+        private val vs = """
+            uniform mat4 uMVPMatrix;
+            attribute vec4 aPosition;
+            void main() {
+                gl_Position = uMVPMatrix * aPosition;
+            }
+        """.trimIndent()
+
+        private val fs = """
+            precision mediump float;
+            uniform vec4 uColor;
+            void main() {
+                gl_FragColor = uColor;
+            }
+        """.trimIndent()
+
+        override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+            GLES20.glClearColor(0.05f, 0.08f, 0.11f, 1.0f)
+            GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+            programId = createProgram(vs, fs)
+            posHandle = GLES20.glGetAttribLocation(programId, "aPosition")
+            mvpHandle = GLES20.glGetUniformLocation(programId, "uMVPMatrix")
+            colorHandle = GLES20.glGetUniformLocation(programId, "uColor")
+        }
+
+        override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+            GLES20.glViewport(0, 0, width, height)
+            val ratio = width.toFloat() / height.coerceAtLeast(1).toFloat()
+            Matrix.frustumM(projMatrix, 0, -ratio, ratio, -1f, 1f, 1f, 10f)
+        }
+
+        override fun onDrawFrame(gl: GL10?) {
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+            Matrix.setLookAtM(viewMatrix, 0, 0f, 0f, 3.2f, 0f, 0f, 0f, 0f, 1f, 0f)
+            Matrix.setIdentityM(modelMatrix, 0)
+            Matrix.rotateM(modelMatrix, 0, rotX, 1f, 0f, 0f)
+            Matrix.rotateM(modelMatrix, 0, rotY, 0f, 1f, 0f)
+            Matrix.multiplyMM(tempMatrix, 0, viewMatrix, 0, modelMatrix, 0)
+            Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, tempMatrix, 0)
+
+            GLES20.glUseProgram(programId)
+            GLES20.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
+            GLES20.glUniform4f(colorHandle, 0.25f, 0.85f, 0.80f, 1.0f)
+
+            GLES20.glEnableVertexAttribArray(posHandle)
+            GLES20.glVertexAttribPointer(posHandle, 3, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, vertexCount)
+            GLES20.glDisableVertexAttribArray(posHandle)
+        }
+    }
+
+    private fun createProgram(vsSource: String, fsSource: String): Int {
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsSource)
+        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsSource)
+        return GLES20.glCreateProgram().also { prog ->
+            GLES20.glAttachShader(prog, vs)
+            GLES20.glAttachShader(prog, fs)
+            GLES20.glLinkProgram(prog)
+        }
+    }
+
+    private fun compileShader(type: Int, source: String): Int {
+        return GLES20.glCreateShader(type).also { shader ->
+            GLES20.glShaderSource(shader, source)
+            GLES20.glCompileShader(shader)
+        }
+    }
+}
