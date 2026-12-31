@@ -16,23 +16,35 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Check project files
+        run: |
+          ls -la
+          cat gradle/wrapper/gradle-wrapper.properties || true
+          cat build.gradle || true
+          cat app/build.gradle || true
 
-      - name: Ensure gradlew exists
-     run: |
-       if [ ! -f ./gradlew ]; then
-         gradle wrapper --gradle-version 8.9 --distribution-type bin
-       fi
-       chmod +x gradlew
+      - name: Install Gradle & generate wrapper
+        uses: gradle/wrapper-validation-action@v3
+        continue-on-error: true
+
+      - name: Setup Gradle CLI
+        run: |
+          if [ ! -f ./gradlew ]; then
+            GRADLE_VERSION="8.9"
+            curl -sSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o gradle.zip
+            unzip -q gradle.zip
+            ./gradle-${GRADLE_VERSION}/bin/gradle wrapper --gradle-version ${GRADLE_VERSION} --distribution-type bin
+            rm -rf gradle-${GRADLE_VERSION} gradle.zip
+          fi
+          chmod +x gradlew
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: ./gradlew assembleDebug --stacktrace --info
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: 3d-tarayici-debug-apk
           path: app/build/outputs/apk/debug/*.apk
