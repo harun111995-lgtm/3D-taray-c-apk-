@@ -47,6 +47,7 @@ import java.util.Date
 import java.util.Locale
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 class MainActivity : ComponentActivity() {
@@ -246,7 +247,7 @@ class MainActivity : ComponentActivity() {
             session.pause()
             startButton.text = "Başlat"
             statusText.text = "Duraklatıldı • Biriken kare: $accumulatedFrames"
-            guideText.text = "Kaydet'e basarak zemin farkı hesaplanmış OBJ + STL üretin"
+            guideText.text = "Kaydet'e basarak temizlenmiş OBJ + STL üretin"
         }
     }
 
@@ -263,7 +264,7 @@ class MainActivity : ComponentActivity() {
 
     private fun saveCurrentScan() {
         saveButton.isEnabled = false
-        statusText.text = "Zemin farkı ve gölgeli mesh oluşturuluyor..."
+        statusText.text = "Sarkıt/dikit filtreli OBJ ve STL oluşturuluyor..."
 
         val framesSnapshot = accumulatedFrames
         if (framesSnapshot > 0) {
@@ -283,7 +284,7 @@ class MainActivity : ComponentActivity() {
                             Toast.LENGTH_LONG
                         ).show()
                     } else {
-                        statusText.text = "Kayıt oluşturulamadı"
+                        statusText.text = "Yeterli tutarlı derinlik karesi oluşmadı (daha fazla kare toplayın)"
                     }
                 }
             }.start()
@@ -634,7 +635,7 @@ class MainActivity : ComponentActivity() {
         }, handler)
     }
 
-    private fun smoothHeightMap(heightMap: FloatArray, cols: Int, rows: Int, passes: Int = 1): FloatArray {
+    private fun smoothHeightMap(heightMap: FloatArray, cols: Int, rows: Int, passes: Int = 2): FloatArray {
         var current = heightMap.copyOf()
         val next = FloatArray(current.size)
         repeat(passes) {
@@ -648,7 +649,7 @@ class MainActivity : ComponentActivity() {
                         for (dc in -1..1) {
                             val nc = c + dc
                             if (nc !in 0 until cols) continue
-                            val w = if (dr == 0 && dc == 0) 6f else if (dr == 0 || dc == 0) 2f else 1f
+                            val w = if (dr == 0 && dc == 0) 4f else if (dr == 0 || dc == 0) 2f else 1f
                             sum += current[nr * cols + nc] * w
                             wSum += w
                         }
@@ -661,30 +662,79 @@ class MainActivity : ComponentActivity() {
         return current
     }
 
-    private fun extractMedianDepthMeters(sum: FloatArray, count: IntArray): Float {
-        val valid = ArrayList<Float>(count.size / 4)
-        for (i in sum.indices) {
-            if (count[i] >= 1) valid.add(sum[i] / count[i])
+    private fun median3x3(src: FloatArray, cols: Int, rows: Int): FloatArray {
+        val out = FloatArray(src.size)
+        val win = FloatArray(9)
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                var n = 0
+                for (dr in -1..1) {
+                    val nr = r + dr
+                    if (nr !in 0 until rows) continue
+                    for (dc in -1..1) {
+                        val nc = c + dc
+                        if (nc !in 0 until cols) continue
+                        win[n++] = src[nr * cols + nc]
+                    }
+                }
+                win.sort(0, n)
+                out[r * cols + c] = win[n / 2]
+            }
         }
-        if (valid.isEmpty()) return 1.0f
-        valid.sort()
-        return valid[valid.size / 2]
+        return out
     }
 
     private fun exportMeshFromAccumulated(sum: FloatArray, count: IntArray): Pair<File, File>? {
-        val floorZ = extractMedianDepthMeters(sum, count)
-        val relief = FloatArray(gridCols * gridRows)
-        for (i in relief.indices) {
-            if (count[i] > 0) {
-                val avgZ = sum[i] / count[i]
-                // Zemine göre girinti/çıkıntıyı koru (ör. düz zemindeki top)
-                val delta = (floorZ - avgZ).coerceIn(-0.40f, 0.40f)
-                relief[i] = delta * 2.0f
-            } else {
-                relief[i] = 0f
+        val minSamples = 3
+        val avgMap = FloatArray(gridCols * gridRows) { Float.NaN }
+        val validSamples = ArrayList<Float>(count.size / 4)
+
+        for (i in sum.indices) {
+            if (count[i] >= minSamples) {
+                val v = sum[i] / count[i]
+                avgMap[i] = v
+                validSamples.add(v)
             }
         }
-        val smoothed = smoothHeightMap(relief, gridCols, gridRows, passes = 1)
+        if (validSamples.size < 64) return null
+
+        validSamples.sort()
+        val floorZ = validSamples[validSamples.size / 2]
+
+        val rowFloor = FloatArray(gridRows) { floorZ }
+        val rowBuf = ArrayList<Float>(gridCols)
+        for (r in 0 until gridRows) {
+            rowBuf.clear()
+            val base = r * gridCols
+            for (c in 0 until gridCols) {
+                val v = avgMap[base + c]
+                if (!v.isNaN() && abs(v - floorZ) < 0.35f) {
+                    rowBuf.add(v)
+                }
+            }
+            if (rowBuf.size >= 8) {
+                rowBuf.sort()
+                rowFloor[r] = rowBuf[rowBuf.size / 2]
+            }
+        }
+
+        val relief = FloatArray(gridCols * gridRows)
+        for (r in 0 until gridRows) {
+            val base = r * gridCols
+            val refZ = rowFloor[r]
+            for (c in 0 until gridCols) {
+                val v = avgMap[base + c]
+                if (v.isNaN()) {
+                    relief[base + c] = 0f
+                } else {
+                    val delta = (refZ - v).coerceIn(-0.10f, 0.14f)
+                    relief[base + c] = if (abs(delta) < 0.008f) 0f else delta
+                }
+            }
+        }
+
+        val medianFiltered = median3x3(relief, gridCols, gridRows)
+        val smoothed = smoothHeightMap(medianFiltered, gridCols, gridRows, passes = 2)
         return writeObjAndStl(smoothed)
     }
 
@@ -707,9 +757,10 @@ class MainActivity : ComponentActivity() {
         lumaList.sort()
         val medianLuma = lumaList[lumaList.size / 2]
         for (i in rawHeights.indices) {
-            rawHeights[i] = (rawHeights[i] - medianLuma) * 0.35f
+            rawHeights[i] = ((rawHeights[i] - medianLuma) * 0.25f).coerceIn(-0.08f, 0.12f)
         }
-        val smoothed = smoothHeightMap(rawHeights, gridCols, gridRows, passes = 1)
+        val medianFiltered = median3x3(rawHeights, gridCols, gridRows)
+        val smoothed = smoothHeightMap(medianFiltered, gridCols, gridRows, passes = 2)
         return writeObjAndStl(smoothed)
     }
 
@@ -719,7 +770,7 @@ class MainActivity : ComponentActivity() {
         val objFile = File(outDir, "scan_$stamp.obj")
         val stlFile = File(outDir, "scan_$stamp.stl")
 
-        val objBuilder = StringBuilder("# 3D Tarayici Xiaomi 17T Relief OBJ\n")
+        val objBuilder = StringBuilder("# 3D Tarayici Xiaomi 17T Filtered OBJ\n")
         val stlBuilder = StringBuilder("solid scan\n")
 
         val verts = Array(gridRows * gridCols) { FloatArray(3) }
@@ -928,7 +979,7 @@ class MainActivity : ComponentActivity() {
                         for (c in 0 until gridCols) {
                             val sx = ((c.toFloat() / (gridCols - 1)) * (dw - 1)).toInt()
                             val rawMm = arr[sy * dw + sx].toInt() and 0xFFFF
-                            if (rawMm in 150..4500) {
+                            if (rawMm in 250..2500) {
                                 val idx = r * gridCols + c
                                 depthSum[idx] += rawMm / 1000f
                                 depthCount[idx]++
