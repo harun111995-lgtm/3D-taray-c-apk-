@@ -62,17 +62,20 @@ class MainActivity : ComponentActivity() {
     private var installRequested = false
     private var isScanning = false
     private var arSupported = false
+    private var depthModeActive = false
     private var cameraTextureId: Int = -1
     private var displayRotation: Int = 0
     private var viewportWidth: Int = 0
     private var viewportHeight: Int = 0
 
-    private val gridCols = 96
-    private val gridRows = 96
+    // Xiaomi 17T (ARCore Depth / yazılım derinliği) için 128x128 ızgara
+    private val gridCols = 128
+    private val gridRows = 128
     private val depthSum = FloatArray(gridCols * gridRows)
     private val depthCount = IntArray(gridCols * gridRows)
     @Volatile private var accumulatedFrames = 0
 
+    // Hareket ve kapsama yönlendirmesi (sol, sağ, üst, alt)
     private var hasOriginPose = false
     private var originX = 0f
     private var originY = 0f
@@ -122,7 +125,7 @@ class MainActivity : ComponentActivity() {
 
         val topPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#990D1114"))
+            setBackgroundColor(Color.parseColor("#AA0D1114"))
             setPadding(32, 28, 32, 20)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -132,14 +135,14 @@ class MainActivity : ComponentActivity() {
         }
 
         statusText = TextView(this).apply {
-            text = "Kamera ve AR kontrol ediliyor..."
+            text = "Xiaomi 17T • Kamera ve AR kontrol ediliyor..."
             setTextColor(Color.WHITE)
             textSize = 14f
         }
 
         guideText = TextView(this).apply {
-            text = "Başlat'a basıp nesnenin etrafında yavaşça hareket edin"
-            setTextColor(Color.parseColor("#7CE8D8"))
+            text = "Başlat'a basıp nesneyi 30-70 cm mesafeden yavaşça tara"
+            setTextColor(Color.parseColor("#4CE0D2"))
             textSize = 15f
             setPadding(0, 8, 0, 0)
         }
@@ -233,13 +236,17 @@ class MainActivity : ComponentActivity() {
             }
             resumeArSession()
             startButton.text = "Durdur"
-            statusText.text = "Canlı tarama aktif • Stabilizasyon açık"
-            guideText.text = "Sabit tutarak başlayın, ardından sola doğru yavaşça ilerleyin"
+            statusText.text = if (depthModeActive) {
+                "Xiaomi 17T • AR Depth aktif"
+            } else {
+                "Xiaomi 17T • Kabartma/Fallback aktif"
+            }
+            guideText.text = "Dokulu zeminde nesneye 30-70 cm yaklaşıp sola ilerleyin"
         } else {
             session.pause()
             startButton.text = "Başlat"
             statusText.text = "Duraklatıldı • Biriken kare: $accumulatedFrames"
-            guideText.text = "Kaydet'e basarak yumuşatılmış OBJ + STL oluşturabilirsiniz"
+            guideText.text = "Kaydet'e basarak zemin farkı hesaplanmış OBJ + STL üretin"
         }
     }
 
@@ -256,7 +263,7 @@ class MainActivity : ComponentActivity() {
 
     private fun saveCurrentScan() {
         saveButton.isEnabled = false
-        statusText.text = "Yumuşatılmış OBJ ve STL oluşturuluyor..."
+        statusText.text = "Zemin farkı ve gölgeli mesh oluşturuluyor..."
 
         val framesSnapshot = accumulatedFrames
         if (framesSnapshot > 0) {
@@ -269,7 +276,7 @@ class MainActivity : ComponentActivity() {
                     if (exported != null) {
                         val (objFile, stlFile) = exported
                         statusText.text = "Kaydedildi: ${objFile.name}"
-                        guideText.text = "Dosyalar bölümünden 3D önizlemeyi açabilirsiniz"
+                        guideText.text = "Dosyalar → 3D Aç ile gölgeli önizleyebilirsiniz"
                         Toast.makeText(
                             this@MainActivity,
                             "OBJ + STL hazır ($framesSnapshot kare): ${stlFile.name}",
@@ -290,7 +297,7 @@ class MainActivity : ComponentActivity() {
                         if (exported != null) {
                             val (objFile, _) = exported
                             statusText.text = "Kaydedildi (kabartma): ${objFile.name}"
-                            guideText.text = "Dosyalar bölümünden 3D önizlemeyi açabilirsiniz"
+                            guideText.text = "Dosyalar → 3D Aç ile gölgeli önizleyebilirsiniz"
                             Toast.makeText(
                                 this@MainActivity,
                                 "OBJ + STL hazır: ${objFile.name}",
@@ -331,7 +338,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showFileActionsDialog(file: File) {
-        val options = arrayOf("Uygulama İçinde 3D Aç", "Paylaş / Dışa Aktar", "Dosyayı Sil")
+        val options = arrayOf("Uygulama İçinde Gölgeli 3D Aç", "Paylaş / Dışa Aktar", "Dosyayı Sil")
         AlertDialog.Builder(this)
             .setTitle(file.name)
             .setItems(options) { _, which ->
@@ -373,7 +380,7 @@ class MainActivity : ComponentActivity() {
             setEGLContextClientVersion(2)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                (resources.displayMetrics.heightPixels * 0.55f).toInt()
+                (resources.displayMetrics.heightPixels * 0.58f).toInt()
             )
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
@@ -382,8 +389,8 @@ class MainActivity : ComponentActivity() {
             var prevY = 0f
             setOnTouchListener { _, event ->
                 if (event.action == MotionEvent.ACTION_MOVE) {
-                    renderer.rotY += (event.x - prevX) * 0.45f
-                    renderer.rotX += (event.y - prevY) * 0.45f
+                    renderer.rotY += (event.x - prevX) * 0.5f
+                    renderer.rotX += (event.y - prevY) * 0.5f
                 }
                 prevX = event.x
                 prevY = event.y
@@ -392,8 +399,8 @@ class MainActivity : ComponentActivity() {
         }
 
         val hint = TextView(this).apply {
-            text = "Döndürmek için sürükleyin • ${vertices.size / 9} üçgen"
-            setTextColor(Color.parseColor("#AEECE2"))
+            text = "Gölgeli 3D • Sürükleyerek döndürün • ${vertices.size / 9} üçgen"
+            setTextColor(Color.parseColor("#4CE0D2"))
             textSize = 13f
             setPadding(24, 16, 24, 16)
             layoutParams = FrameLayout.LayoutParams(
@@ -490,7 +497,7 @@ class MainActivity : ComponentActivity() {
         val cy = (minY + maxY) * 0.5f
         val cz = (minZ + maxZ) * 0.5f
         val span = maxOf(maxX - minX, maxY - minY, maxZ - minZ).coerceAtLeast(1e-4f)
-        val scale = 1.6f / span
+        val scale = 1.7f / span
         val out = FloatArray(data.size)
         i = 0
         while (i + 2 < data.size) {
@@ -555,6 +562,9 @@ class MainActivity : ComponentActivity() {
                 focusMode = Config.FocusMode.AUTO
                 if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
                     depthMode = Config.DepthMode.AUTOMATIC
+                    depthModeActive = true
+                } else {
+                    depthModeActive = false
                 }
             }
             session.configure(config)
@@ -565,7 +575,11 @@ class MainActivity : ComponentActivity() {
             arSession = session
             arSupported = true
             saveButton.isEnabled = true
-            statusText.text = "AR oturumu hazır • Başlat'a bas"
+            statusText.text = if (depthModeActive) {
+                "Xiaomi 17T • AR Depth hazır"
+            } else {
+                "Xiaomi 17T • Kabartma mod hazır"
+            }
         } catch (_: UnavailableUserDeclinedInstallationException) {
             statusText.text = "ARCore kurulumu reddedildi."
         } catch (_: UnavailableArcoreNotInstalledException) {
@@ -620,7 +634,7 @@ class MainActivity : ComponentActivity() {
         }, handler)
     }
 
-    private fun smoothHeightMap(heightMap: FloatArray, cols: Int, rows: Int, passes: Int = 2): FloatArray {
+    private fun smoothHeightMap(heightMap: FloatArray, cols: Int, rows: Int, passes: Int = 1): FloatArray {
         var current = heightMap.copyOf()
         val next = FloatArray(current.size)
         repeat(passes) {
@@ -634,7 +648,7 @@ class MainActivity : ComponentActivity() {
                         for (dc in -1..1) {
                             val nc = c + dc
                             if (nc !in 0 until cols) continue
-                            val w = if (dr == 0 && dc == 0) 4f else if (dr == 0 || dc == 0) 2f else 1f
+                            val w = if (dr == 0 && dc == 0) 6f else if (dr == 0 || dc == 0) 2f else 1f
                             sum += current[nr * cols + nc] * w
                             wSum += w
                         }
@@ -647,13 +661,31 @@ class MainActivity : ComponentActivity() {
         return current
     }
 
-    private fun exportMeshFromAccumulated(sum: FloatArray, count: IntArray): Pair<File, File>? {
-        val rawHeights = FloatArray(gridCols * gridRows)
-        for (i in rawHeights.indices) {
-            rawHeights[i] = if (count[i] > 0) (sum[i] / count[i]) else 1.2f
+    private fun extractMedianDepthMeters(sum: FloatArray, count: IntArray): Float {
+        val valid = ArrayList<Float>(count.size / 4)
+        for (i in sum.indices) {
+            if (count[i] >= 1) valid.add(sum[i] / count[i])
         }
-        val smoothed = smoothHeightMap(rawHeights, gridCols, gridRows, passes = 3)
-        return writeObjAndStl(smoothed, negateZ = true)
+        if (valid.isEmpty()) return 1.0f
+        valid.sort()
+        return valid[valid.size / 2]
+    }
+
+    private fun exportMeshFromAccumulated(sum: FloatArray, count: IntArray): Pair<File, File>? {
+        val floorZ = extractMedianDepthMeters(sum, count)
+        val relief = FloatArray(gridCols * gridRows)
+        for (i in relief.indices) {
+            if (count[i] > 0) {
+                val avgZ = sum[i] / count[i]
+                // Zemine göre girinti/çıkıntıyı koru (ör. düz zemindeki top)
+                val delta = (floorZ - avgZ).coerceIn(-0.40f, 0.40f)
+                relief[i] = delta * 2.0f
+            } else {
+                relief[i] = 0f
+            }
+        }
+        val smoothed = smoothHeightMap(relief, gridCols, gridRows, passes = 1)
+        return writeObjAndStl(smoothed)
     }
 
     private fun exportMeshFromBitmap(bitmap: Bitmap?): Pair<File, File>? {
@@ -661,35 +693,42 @@ class MainActivity : ComponentActivity() {
         val bw = bitmap.width
         val bh = bitmap.height
         val rawHeights = FloatArray(gridCols * gridRows)
+        val lumaList = ArrayList<Float>(gridCols * gridRows)
         for (r in 0 until gridRows) {
             val sy = ((r.toFloat() / (gridRows - 1)) * (bh - 1)).toInt()
             for (c in 0 until gridCols) {
                 val sx = ((c.toFloat() / (gridCols - 1)) * (bw - 1)).toInt()
                 val px = bitmap.getPixel(sx, sy)
                 val luma = (0.299f * Color.red(px) + 0.587f * Color.green(px) + 0.114f * Color.blue(px)) / 255f
-                rawHeights[r * gridCols + c] = luma * 0.22f
+                rawHeights[r * gridCols + c] = luma
+                lumaList.add(luma)
             }
         }
-        val smoothed = smoothHeightMap(rawHeights, gridCols, gridRows, passes = 2)
-        return writeObjAndStl(smoothed, negateZ = false)
+        lumaList.sort()
+        val medianLuma = lumaList[lumaList.size / 2]
+        for (i in rawHeights.indices) {
+            rawHeights[i] = (rawHeights[i] - medianLuma) * 0.35f
+        }
+        val smoothed = smoothHeightMap(rawHeights, gridCols, gridRows, passes = 1)
+        return writeObjAndStl(smoothed)
     }
 
-    private fun writeObjAndStl(heights: FloatArray, negateZ: Boolean): Pair<File, File> {
+    private fun writeObjAndStl(heights: FloatArray): Pair<File, File> {
         val outDir = getScansDir()
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val objFile = File(outDir, "scan_$stamp.obj")
         val stlFile = File(outDir, "scan_$stamp.stl")
 
-        val objBuilder = StringBuilder("# 3D Tarayici Smoothed OBJ\n")
+        val objBuilder = StringBuilder("# 3D Tarayici Xiaomi 17T Relief OBJ\n")
         val stlBuilder = StringBuilder("solid scan\n")
 
         val verts = Array(gridRows * gridCols) { FloatArray(3) }
         for (r in 0 until gridRows) {
             for (c in 0 until gridCols) {
                 val idx = r * gridCols + c
-                val x = (c - gridCols / 2f) * 0.015f
-                val y = (gridRows / 2f - r) * 0.015f
-                val z = if (negateZ) -heights[idx] else heights[idx]
+                val x = (c - gridCols / 2f) * 0.012f
+                val y = (gridRows / 2f - r) * 0.012f
+                val z = heights[idx]
                 verts[idx][0] = x
                 verts[idx][1] = y
                 verts[idx][2] = z
@@ -744,7 +783,7 @@ class MainActivity : ComponentActivity() {
 
         if (!trackingOk) {
             runOnUiThread {
-                guideText.text = "Yüzey takibi zayıf • Işığı artırın ve yavaşça hareket edin"
+                guideText.text = "Yüzey takibi zayıf • Zemine desen/ışık ekleyin ve yavaşlayın"
             }
             return
         }
@@ -777,7 +816,7 @@ class MainActivity : ComponentActivity() {
             !coveredRight -> "Şimdi sağ tarafa geç, bu kısmı henüz çekmedin ($doneCount/4 açı)"
             !coveredUp -> "Biraz yukarı çıkıp üst açıyı tara ($doneCount/4 açı)"
             !coveredDown -> "Biraz aşağı inip alt kısmı tamamla ($doneCount/4 açı)"
-            else -> "Harika! 4 açı da tamamlandı • Kaydet'e basabilirsiniz ($accumulatedFrames kare)"
+            else -> "4 açı tamamlandı • Kaydet'e basabilirsiniz ($accumulatedFrames kare)"
         }
 
         runOnUiThread {
@@ -865,8 +904,17 @@ class MainActivity : ComponentActivity() {
                 val pose = cam.pose
                 updateScanGuidance(pose.tx(), pose.ty(), pose.tz(), cam.trackingState == TrackingState.TRACKING)
 
-                try {
-                    val depthImage = frame.acquireDepthImage16Bits()
+                val depthImage = try {
+                    frame.acquireRawDepthImage16Bits()
+                } catch (_: Exception) {
+                    try {
+                        frame.acquireDepthImage16Bits()
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+
+                if (depthImage != null) {
                     val plane = depthImage.planes[0]
                     val shortBuf = plane.buffer.order(ByteOrder.nativeOrder()).asShortBuffer()
                     val dw = depthImage.width
@@ -888,7 +936,6 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     accumulatedFrames++
-                } catch (_: Exception) {
                 }
             } catch (_: Exception) {
                 return
@@ -913,13 +960,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private inner class ModelPreviewRenderer(triangles: FloatArray) : GLSurfaceView.Renderer {
-        @Volatile var rotX = 20f
-        @Volatile var rotY = 25f
+        @Volatile var rotX = 28f
+        @Volatile var rotY = 30f
 
         private val vertexCount = triangles.size / 3
-        private val vertexBuffer: FloatBuffer = ByteBuffer.allocateDirect(triangles.size * 4)
+        private val shadedData = buildShadedVertexData(triangles)
+        private val vertexBuffer: FloatBuffer = ByteBuffer.allocateDirect(shadedData.size * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
-                put(triangles); position(0)
+                put(shadedData); position(0)
             }
 
         private val mvpMatrix = FloatArray(16)
@@ -930,31 +978,71 @@ class MainActivity : ComponentActivity() {
 
         private var programId = 0
         private var posHandle = 0
+        private var normalHandle = 0
         private var mvpHandle = 0
+        private var lightDirHandle = 0
         private var colorHandle = 0
 
         private val vs = """
             uniform mat4 uMVPMatrix;
             attribute vec4 aPosition;
+            attribute vec3 aNormal;
+            varying vec3 vNormal;
             void main() {
                 gl_Position = uMVPMatrix * aPosition;
+                vNormal = aNormal;
             }
         """.trimIndent()
 
         private val fs = """
             precision mediump float;
+            varying vec3 vNormal;
+            uniform vec3 uLightDir;
             uniform vec4 uColor;
             void main() {
-                gl_FragColor = uColor;
+                vec3 n = normalize(vNormal);
+                float diff = max(dot(n, normalize(uLightDir)), 0.0);
+                float backDiff = max(dot(-n, normalize(uLightDir)), 0.0) * 0.25;
+                float lighting = 0.24 + diff * 0.72 + backDiff;
+                gl_FragColor = vec4(uColor.rgb * lighting, uColor.a);
             }
         """.trimIndent()
+
+        private fun buildShadedVertexData(tris: FloatArray): FloatArray {
+            val out = FloatArray(tris.size * 2)
+            var i = 0
+            var o = 0
+            while (i + 8 < tris.size) {
+                val ax = tris[i]; val ay = tris[i + 1]; val az = tris[i + 2]
+                val bx = tris[i + 3]; val by = tris[i + 4]; val bz = tris[i + 5]
+                val cx = tris[i + 6]; val cy = tris[i + 7]; val cz = tris[i + 8]
+
+                val ux = bx - ax; val uy = by - ay; val uz = bz - az
+                val vx = cx - ax; val vy = cy - ay; val vz = cz - az
+                var nx = uy * vz - uz * vy
+                var ny = uz * vx - ux * vz
+                var nz = ux * vy - uy * vx
+                val len = sqrt((nx * nx + ny * ny + nz * nz).toDouble()).toFloat().coerceAtLeast(1e-6f)
+                nx /= len; ny /= len; nz /= len
+
+                val pts = floatArrayOf(ax, ay, az, bx, by, bz, cx, cy, cz)
+                for (p in 0 until 3) {
+                    out[o++] = pts[p * 3]; out[o++] = pts[p * 3 + 1]; out[o++] = pts[p * 3 + 2]
+                    out[o++] = nx; out[o++] = ny; out[o++] = nz
+                }
+                i += 9
+            }
+            return out
+        }
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             GLES20.glClearColor(0.05f, 0.08f, 0.11f, 1.0f)
             GLES20.glEnable(GLES20.GL_DEPTH_TEST)
             programId = createProgram(vs, fs)
             posHandle = GLES20.glGetAttribLocation(programId, "aPosition")
+            normalHandle = GLES20.glGetAttribLocation(programId, "aNormal")
             mvpHandle = GLES20.glGetUniformLocation(programId, "uMVPMatrix")
+            lightDirHandle = GLES20.glGetUniformLocation(programId, "uLightDir")
             colorHandle = GLES20.glGetUniformLocation(programId, "uColor")
         }
 
@@ -966,7 +1054,7 @@ class MainActivity : ComponentActivity() {
 
         override fun onDrawFrame(gl: GL10?) {
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
-            Matrix.setLookAtM(viewMatrix, 0, 0f, 0f, 3.2f, 0f, 0f, 0f, 0f, 1f, 0f)
+            Matrix.setLookAtM(viewMatrix, 0, 0f, 0f, 3.1f, 0f, 0f, 0f, 0f, 1f, 0f)
             Matrix.setIdentityM(modelMatrix, 0)
             Matrix.rotateM(modelMatrix, 0, rotX, 1f, 0f, 0f)
             Matrix.rotateM(modelMatrix, 0, rotY, 0f, 1f, 0f)
@@ -975,12 +1063,22 @@ class MainActivity : ComponentActivity() {
 
             GLES20.glUseProgram(programId)
             GLES20.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
-            GLES20.glUniform4f(colorHandle, 0.25f, 0.85f, 0.80f, 1.0f)
+            GLES20.glUniform3f(lightDirHandle, 0.55f, 0.72f, 0.65f)
+            GLES20.glUniform4f(colorHandle, 0.22f, 0.84f, 0.78f, 1.0f)
 
+            val stride = 6 * 4
+            vertexBuffer.position(0)
             GLES20.glEnableVertexAttribArray(posHandle)
-            GLES20.glVertexAttribPointer(posHandle, 3, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+            GLES20.glVertexAttribPointer(posHandle, 3, GLES20.GL_FLOAT, false, stride, vertexBuffer)
+
+            vertexBuffer.position(3)
+            GLES20.glEnableVertexAttribArray(normalHandle)
+            GLES20.glVertexAttribPointer(normalHandle, 3, GLES20.GL_FLOAT, false, stride, vertexBuffer)
+
             GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, vertexCount)
+
             GLES20.glDisableVertexAttribArray(posHandle)
+            GLES20.glDisableVertexAttribArray(normalHandle)
         }
     }
 
