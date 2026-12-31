@@ -241,12 +241,12 @@ class MainActivity : ComponentActivity() {
     private fun initArSessionIfPossible() {
         try {
             when (ArCoreApk.getInstance().requestInstall(this, !installRequested)) {
-                ArCoreApk.InstallBehavior.INSTALL_REQUESTED -> {
+                ArCoreApk.InstallStatus.INSTALL_REQUESTED -> {
                     installRequested = true
                     statusText.text = "Google Play Hizmetleri (AR) kurulumu istendi..."
                     return
                 }
-                ArCoreApk.InstallBehavior.INSTALLED -> Unit
+                ArCoreApk.InstallStatus.INSTALLED -> Unit
             }
 
             val session = Session(this)
